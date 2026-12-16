@@ -52,15 +52,36 @@ function Winget-Install([string]$Id, [string[]]$Extra = @()) {
 }
 
 $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+function Find-LinkExe([string]$vs) {
+    # The x64-hosted, x64-targeting MSVC linker; a registered component without it is not enough.
+    Get-ChildItem (Join-Path $vs 'VC\Tools\MSVC') -Directory -ErrorAction SilentlyContinue |
+        Sort-Object { try { [version]$_.Name } catch { [version]'0.0' } } -Descending |
+        ForEach-Object { Join-Path $_.FullName 'bin\Hostx64\x64\link.exe' } |
+        Where-Object { Test-Path $_ } | Select-Object -First 1
+}
 function Find-VcTools {
+    # Any Visual Studio product (Build Tools, Community, Professional, ...) whose MSVC x64 linker exists.
     if (-not (Test-Path $vswhere)) { return $null }
-    $p = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+    foreach ($p in @(& $vswhere -all -products * -property installationPath)) {
+        if ($p -and (Find-LinkExe $p) -and (Test-Path (Join-Path $p 'VC\Auxiliary\Build\vcvars64.bat'))) { return $p }
+    }
+    return $null
+}
+function Find-AnyVsInstall {
+    if (-not (Test-Path $vswhere)) { return $null }
+    $p = & $vswhere -latest -products * -property installationPath
     if ($p) { return $p } else { return $null }
 }
-function Find-BuildToolsInstall {
-    if (-not (Test-Path $vswhere)) { return $null }
-    $p = & $vswhere -latest -products Microsoft.VisualStudio.Product.BuildTools -property installationPath
-    if ($p) { return $p } else { return $null }
+function Import-VcVars([string]$vs) {
+    # Load the x64 developer environment (what "Developer PowerShell" does) so cargo/rustc use this toolset.
+    $bat = Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
+    if (-not (Test-Path $bat)) { throw "vcvars64.bat not found in $vs" }
+    $out = & cmd.exe /d /c "`"$bat`" >nul 2>&1 && set"
+    if ($LASTEXITCODE -ne 0) { throw "vcvars64.bat failed in $vs" }
+    foreach ($line in $out) { if ($line -match '^([^=]+)=(.*)$') { Set-Item -Path "env:$($matches[1])" -Value $matches[2] } }
+    $link = Get-Command link.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $link -or $link.Source -notmatch 'MSVC') { throw "link.exe from MSVC is not on PATH after vcvars64 (found: $($link.Source))" }
+    Write-Host "  MSVC environment loaded: $($link.Source)"
 }
 function Find-Dxc {
     $kits = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
@@ -87,7 +108,7 @@ function Show($s) {
     & $row 'winget' $s.winget ''
     & $row 'Git' $s.git $(if ($s.git) { (git --version) } else { '' })
     & $row 'Rust (rustup)' $s.rustup $(if ($s.rustup) { (rustup --version 2>$null | Select-Object -First 1) } else { '' })
-    & $row 'VS Build Tools C++ x64' ([bool]$s.vctools) $s.vctools
+    & $row 'MSVC x64 linker' ([bool]$s.vctools) $(if ($s.vctools) { Find-LinkExe $s.vctools } else { $vsAny = Find-AnyVsInstall; if ($vsAny) { "Visual Studio at $vsAny has no link.exe (C++ x64 tools missing)" } else { 'no Visual Studio found' } })
     & $row 'dxc (Windows SDK)' ([bool]$s.dxc) $s.dxc
 }
 
@@ -108,11 +129,13 @@ if (-not $CheckOnly) {
     if (-not $s.git) { Winget-Install 'Git.Git' }
     if (-not $s.rustup) { Winget-Install 'Rustlang.Rustup' }
     if (-not $s.vctools) {
-        $bt = Find-BuildToolsInstall
-        if ($bt) {
-            Write-Host "  Build Tools present without the C++ workload: adding it..." -ForegroundColor Cyan
+        $vs = Find-AnyVsInstall
+        if ($vs) {
+            Write-Host "  Visual Studio at $vs has no MSVC x64 linker: adding the C++ x64 tools and a Windows SDK..." -ForegroundColor Cyan
             $installer = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\setup.exe'
-            $p = Start-Process $installer -ArgumentList @('modify', '--installPath', "`"$bt`"", '--add', 'Microsoft.VisualStudio.Workload.VCTools', '--includeRecommended', '--quiet', '--norestart') -Wait -PassThru
+            $vsArgs = @('modify', '--installPath', "`"$vs`"", '--add', 'Microsoft.VisualStudio.Component.VC.Tools.x86.x64')
+            if (-not (Find-Dxc)) { $vsArgs += @('--add', 'Microsoft.VisualStudio.Component.Windows11SDK.26100') }
+            $p = Start-Process $installer -ArgumentList ($vsArgs + @('--quiet', '--norestart')) -Wait -PassThru
             if ($p.ExitCode -notin 0, 3010) { throw "Visual Studio Installer modify failed (exit $($p.ExitCode))" }
         } else {
             Winget-Install 'Microsoft.VisualStudio.2022.BuildTools' @('--override', '--quiet --wait --norestart --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended')
@@ -152,6 +175,7 @@ if (Test-Path (Join-Path $Dir '.git')) {
     git clone -c core.autocrlf=false --depth 1 -b $Branch $Repo $Dir; if ($LASTEXITCODE) { throw 'git clone failed' }
 }
 Write-Host "source at commit $(git -C $Dir log -1 --format='%h %s')"
+Import-VcVars (Find-VcTools)
 $env:DXC = Find-Dxc
 $env:RUSTFLAGS = '-C target-cpu=x86-64-v3'
 $env:CARGO_ENCODED_RUSTFLAGS = ''
