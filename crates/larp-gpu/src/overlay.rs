@@ -998,6 +998,39 @@ mod copy {
         record_prepared(list, back, width, height, place, d.panel.as_ref()?)
     }
 
+    /// Where the F9 panel (`w` x `h`) sits in a `width` x `height` output.
+    /// `LARP_PANEL_POSITION`, read once: `top-left` (the default, as before),
+    /// `top-right`, `bottom-left`, `bottom-right`, or `left:N` / `right:N` with
+    /// N the percent of the free height above the panel (0 top, 100 bottom).
+    /// The caller has checked that `w + inset <= width` and `h + inset <= height`.
+    fn corner_origin(width: u32, height: u32, w: u32, h: u32, inset: u32) -> (u32, u32) {
+        static POSITION: std::sync::OnceLock<(bool, u32)> = std::sync::OnceLock::new();
+        let &(right, percent) = POSITION.get_or_init(|| {
+            parse_panel_position(&std::env::var("LARP_PANEL_POSITION").unwrap_or_default())
+        });
+        let x = if right { width - w - inset } else { inset };
+        let free = (height - h).saturating_sub(2 * inset);
+        let y = inset + (u64::from(free) * u64::from(percent) / 100) as u32;
+        (x, y)
+    }
+
+    /// `(right side, percent down)` for a `LARP_PANEL_POSITION` value; anything
+    /// unrecognised is the top left corner.
+    fn parse_panel_position(value: &str) -> (bool, u32) {
+        let v = value.trim().to_ascii_lowercase();
+        let percent = |n: &str| n.trim().trim_end_matches('%').trim().parse::<u32>().map_or(0, |n| n.min(100));
+        match v.split_once(':') {
+            Some(("left", n)) => (false, percent(n)),
+            Some(("right", n)) => (true, percent(n)),
+            _ => match v.as_str() {
+                "top-right" => (true, 0),
+                "bottom-left" => (false, 100),
+                "bottom-right" => (true, 100),
+                _ => (false, 0),
+            },
+        }
+    }
+
     fn record_prepared(
         list: &ID3D12GraphicsCommandList,
         back: &ID3D12Resource,
@@ -1014,7 +1047,7 @@ mod copy {
         }
         let (x, y) = match place {
             Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
-            Place::Corner => (inset, inset),
+            Place::Corner => corner_origin(width, height, f.Width, f.Height, inset),
             Place::Top => ((width - f.Width) / 2, inset),
         };
         let from = D3D12_TEXTURE_COPY_LOCATION {
